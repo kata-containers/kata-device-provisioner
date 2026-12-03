@@ -239,7 +239,7 @@ fn provision(mode: Mode, bind_fabric: bool, roots: &Roots) -> Result<()> {
     drivers::verify_bindable(&sysfs, &planned)?;
 
     let changing = writable(&sysfs, &planned, mode, &unreadable);
-    verify_idle(roots, &sysfs, &changing)?;
+    idle::verify(&roots.proc, &roots.dev_vfio, &sysfs, &changing)?;
     if !changing.is_empty() {
         nfd::remove(&roots.host_root)?;
     }
@@ -478,22 +478,6 @@ fn writable<'a>(
         .collect()
 }
 
-fn verify_idle(roots: &Roots, sysfs: &Sysfs, states: &[&DeviceState]) -> Result<()> {
-    for state in states {
-        let holders = idle::holders(&roots.proc, &roots.dev_vfio, sysfs, state);
-        if let Some(holder) = holders.first() {
-            bail!(
-                "{}: in use by pid {} ({}): refusing to change a device a VM may be running on",
-                state.address,
-                holder.pid,
-                holder.comm
-            );
-        }
-    }
-
-    Ok(())
-}
-
 fn uninstall(roots: &Roots) -> Result<()> {
     nfd::remove(&roots.host_root)?;
     modules::unpersist(&roots.host_root)?;
@@ -634,11 +618,8 @@ mod tests {
             Mode::On,
             &HashMap::new(),
         );
-        let outcome = verify_idle(
-            &roots(&sysfs, &proc_root, &dev_vfio, &host),
-            &sysfs.sysfs,
-            &writable,
-        );
+        let roots = roots(&sysfs, &proc_root, &dev_vfio, &host);
+        let outcome = idle::verify(&roots.proc, &roots.dev_vfio, &sysfs.sysfs, &writable);
 
         assert_eq!(outcome.is_err(), refused, "{outcome:?}");
     }

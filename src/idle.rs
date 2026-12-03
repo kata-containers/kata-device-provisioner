@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::device::DeviceState;
+use anyhow::{bail, Result};
 use pcilibs_rs::Sysfs;
 
 pub const PROC: &str = "/proc";
@@ -21,6 +22,27 @@ pub struct Holder {
     pub pid: u32,
     pub comm: String,
     pub node: PathBuf,
+}
+
+pub fn verify(
+    proc_root: &Path,
+    dev_vfio: &Path,
+    sysfs: &Sysfs,
+    states: &[&DeviceState],
+) -> Result<()> {
+    for state in states {
+        let holders = holders(proc_root, dev_vfio, sysfs, state);
+        if let Some(holder) = holders.first() {
+            bail!(
+                "{}: in use by pid {} ({}): refusing to change a device a VM may be running on",
+                state.address,
+                holder.pid,
+                holder.comm
+            );
+        }
+    }
+
+    Ok(())
 }
 
 /// Unreadable `/proc` entries are skipped: the caller is root, so one it
