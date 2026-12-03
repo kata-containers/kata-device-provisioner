@@ -17,7 +17,8 @@ job, which means the per-node Job carries no ServiceAccount token.
 
 ```text
 src/
-  main.rs    CLI (status / apply / uninstall / probe) and stage order
+  main.rs    CLI (status / apply / uninstall / probe / direct-translated) and
+             stage order
   device.rs  vendor-neutral discovery + the DEVICES table (PCI identity ->
              provisioning kind + label scheme) -> one DeviceState per device,
              plus the NVSwitch fabric pcilibs-rs names on the node
@@ -33,6 +34,8 @@ src/
   node_feature_rule.rs test-only: renders the chart's NodeFeatureRule from
              DEVICES and the pcilibs-rs catalog; fails while the template is stale
   nvidia.rs  NVIDIA in-band CC mode, reached only via Provisioning::NvidiaInBandCc
+  p2p.rs     --p2p-rdma: the Direct Translated P2P bit on the switch ports
+             around each passthrough GPU, and ATS in the ConnectX firmware
   probe.rs   what the udev rules run at boot: one drivers_probe write at a
              time, repeated until the device has a driver
 ```
@@ -55,11 +58,14 @@ all, so a trait shaped like NVIDIA's would be the wrong abstraction
   belong there rather than here, and that code is MIT under NVIDIA's copyright
   inside an Apache-2.0 crate: keep the SPDX headers and say in a comment which
   `gpu-admin-tools` file each new register or knob id came from.
-- The host's `modprobe` — the one thing this shells out to, to load `vfio-pci`
-  on a node that has never run this. libkmod would tie the image to a build
-  that understands the host's module compression; the host's own modprobe
-  cannot get that wrong. `modules.rs` does what kata-deploy's
-  `install_stage_load_kernel_modules` does, including the `chroot`.
+- The host's `modprobe`, which loads `vfio-pci` on a node that has never run
+  this. libkmod would tie the image to a build that understands the host's
+  module compression; the host's own modprobe cannot get that wrong.
+  `modules.rs` does what kata-deploy's `install_stage_load_kernel_modules`
+  does, including the `chroot`.
+- The host's `mlxconfig` or `mstconfig`, under `--p2p-rdma` only. It reads and
+  writes the `ATS_ENABLED` setting in ConnectX firmware, through the same
+  `chroot`. No other host program is run.
 
 ## Principles
 
@@ -111,6 +117,10 @@ all, so a trait shaped like NVIDIA's would be the wrong abstraction
   require unbinding first.
 - The mode only becomes active after a reset. Setting without resetting is a
   bug, not an optimisation.
+- `--p2p-rdma` adds one ACS bit, Direct Translated P2P, and writes no other.
+  The kernel owns the remaining ACS bits and computes the IOMMU groups from
+  them. `apply` and the boot rule set the bit through one function,
+  `p2p::set_direct_translated`.
 
 ## Building and testing
 

@@ -40,7 +40,8 @@ One per-node Job running `apply` once:
 
 ```text
 host-check -> discover -> resolve-drivers -> verify-idle
-           -> load-modules -> cc-mode -> reset -> persist -> bind -> verify
+           -> load-modules -> cc-mode -> reset -> persist
+           -> p2p -> bind -> verify
 ```
 
 The stages are functions in one process, not ordered `initContainers`. Splitting
@@ -53,12 +54,13 @@ boundary in the middle of the set-and-reset pair, which has to be atomic.
 | `discover` | Enumerate devices from sysfs, classify against the `DEVICES` table (`pcilibs-rs`), read current driver and CC mode |
 | `resolve-drivers` | Per device, read its vfio module out of the running kernel's `modules.alias`. Before anything is mutated: a node whose kernel has no driver for one of its GPUs must be refused before a GPU is reset, not after. A target another driver holds is refused here too |
 | `verify-idle` | Refuse to touch a device anything holds open, found by scanning `/proc/*/fd` for the device's `/dev/vfio` group node or cdev. Every device is checked before any device is touched, so a busy node is refused whole rather than half-transitioned |
-| `load-modules` | Load each vfio module and read the driver name it registers. After `verify-idle`, because `vfio-pci` binds the ids a saved `ids=` option names as it loads, which makes this the first write to the node |
+| `load-modules` | Load each vfio module and read the driver name it registers. After `verify-idle`, because `vfio-pci` binds the ids a saved `ids=` option names as it loads, which makes this the first stage that binds a device |
 | `cc-mode` | Persist the desired CC mode in the GPU's EEPROM (`pcilibs_rs::cc`) |
 | `reset` | Function-level reset; the new mode only takes effect after it |
 | `persist` | Write the node's `modules-load.d` and `modprobe.d` configuration, plus a `udev` rule for anything that binds only through `driver_override`, so the binding survives a reboot |
+| `p2p` | With `--p2p-rdma` only: set the Direct Translated P2P bit on the switch downstream ports around each passthrough GPU. `persist` has written the udev rule that sets the bit again at boot. The ATS read and the firmware write run before `load-modules`, see [The GPUDirect RDMA path](#the-gpudirect-rdma-path) |
 | `bind` | `driver_override` + probe, so the node is usable now without waiting for one |
-| `verify` | Re-read the mode and the binding from the hardware; the run fails loudly if it disagrees |
+| `verify` | Re-read the mode and the binding from the hardware, and with `--p2p-rdma` each port bit and each NIC's ATS capability; the run fails if any of them disagrees |
 
 The completion label that follows a successful run is written by the
 dispatcher, not by this component — see below. The one fact this component
@@ -609,6 +611,141 @@ is reached through management PFs cannot take PPCIE at all.
   of this and needs nothing on the node, but takes a reboot to change and is the
   image builder's decision rather than the cluster's. Nodes built that way are
   already provisioned as far as binding goes; `status` and `verify` still work.
+
+### The GPUDirect RDMA path
+
+`--p2p-rdma` sets up the PCIe path GPUDirect RDMA uses between a passthrough
+GPU and the ConnectX NIC behind the same PCIe switch. It has two parts: one ACS
+bit on the switch ports, and ATS on the NIC. The NVIDIA HGX Shared NVSwitch
+guide (release 19.0, sections 2.6 and 2.7) has the host set both. Passthrough works
+without either. Without them a request from the NIC reaches the GPU through the
+root complex.
+
+#### One ACS bit is added to the bits the kernel sets
+
+With an IOMMU on, the kernel sets four ACS bits on every capable port at
+enumeration: source validation, request redirect, completion redirect and
+upstream forwarding. It computes the IOMMU groups from those bits. The guide
+has the host write `0x5d` to every ACS control register. The kernel's four bits
+are `0x1d` of that value. The remaining bit, `0x40`, is Direct Translated P2P,
+and the kernel leaves it off.
+
+With request redirect on, a switch port sends every peer-to-peer request up to
+the root complex. Direct Translated P2P exempts the requests that a device
+marked as translated through ATS. The switch routes those to the peer port
+directly. The kernel does not read this bit when it computes IOMMU groups, so
+setting it on a running node changes no group and needs no rebind.
+
+The run sets that bit and no other. It reads the control register and writes
+the value back with the bit added, so the kernel's bits stay. A port whose ACS
+capability has no Direct Translated P2P is reported and never written. Requests
+through such a port still go through the root complex.
+
+The kernel keeps no copy of the ACS control register. When it restores a port,
+`pci_restore_state` reads the register from the port and ORs its own bits into
+that value. A port that keeps its registers in D3hot therefore keeps the bit. A
+reset that clears the port's registers also clears the bit, and it stays off
+until the next boot or the next `apply --p2p-rdma`.
+
+#### The ports are read from the topology
+
+There is no table of switch models. Each passthrough GPU the run plans to bind
+is a starting point. Fabric management functions and NVSwitch chips are not
+starting points. From the GPU, `pcilibs_rs::pcie::switch_ports` follows the
+sysfs directory nesting up to the root port. At each level it keeps the bridges
+under the same parent that have an ACS capability. Those are the downstream
+ports of every switch between the GPU and the root. The PCIe specification
+gives a switch upstream port no ACS capability, so upstream ports are left out.
+Root ports are not switch ports and are never listed. The NICs are the ConnectX
+physical network functions directly below those ports. A VF is left out,
+because the firmware setting belongs to its physical function. A GPU on a root
+port has no switch ports, so the flag changes nothing for it.
+
+#### A udev rule sets the bit again at boot
+
+The control register is runtime state, so the bit is gone after a reboot. The
+kernel sets its own bits at enumeration, and the port's `add` event reaches
+udev after that. `persist` therefore writes one udev rule per port. The rule
+matches the port's `add` event by address, vendor id and device id, and runs
+`/etc/kata-device-provisioner/kata-device-provisioner direct-translated %k`.
+
+That program is the copy of this binary that `persist` installs beside the
+rules, and `direct-translated` is a hidden subcommand. It calls the function
+`apply` calls, so the boot write and the `apply` write are one implementation
+with the same checks. The node needs no extra package for the boot write.
+
+The rule names the address as well as the ids because the port set depends on
+the PCI addresses of this node's GPUs. A port with the same ids on a path
+without a passthrough GPU is left alone. Reprovision after a PCI address
+change.
+
+`persist` writes the rule before `p2p` sets the bit. After a crash between the
+two, the next boot sets the bit. The boot configuration is written before
+binding for the same reason.
+
+The kernel's `pci=config_acs=` parameter sets the same bit at enumeration and
+needs no udev rule. It was rejected for the reason `vfio-pci.ids=` was rejected
+above: the kernel command line is the image builder's decision, and a change
+to it needs a reboot.
+
+#### ATS is a firmware setting of the NIC
+
+A ConnectX exposes the ATS capability only when `ATS_ENABLED` is on in its
+firmware, and a change to that setting is active after the next boot. The
+IOMMU driver sets the enable bit of the capability when it attaches the
+function to a domain, so the run never writes the capability. The run handles
+the firmware setting in a read pass and a write pass, so that the firmware
+write comes after the idle check.
+
+The read pass runs after `resolve-drivers` and changes nothing. A NIC that
+exposes the capability is active, and the firmware is not queried for it. For
+every other NIC the firmware tool reads `ATS_ENABLED`. On means a reboot is
+pending. Off means the write pass turns it on. A missing tool or a failed
+query fails the run here.
+
+The write pass runs after `verify-idle` and before `load-modules`. A node
+refused as busy has no firmware change. The pass turns `ATS_ENABLED` on for
+each NIC that has it off. The run then fails if any NIC is not active. The
+error names those NICs and says to reboot the node and run again. When every
+NIC is active the pass writes nothing.
+
+The run fails here because the dispatcher labels a node after a successful
+run. On a labelled node without ATS, every request from the NIC to the GPU
+would go through the root complex, and nothing would report it.
+
+Like every failed run, this run withdraws the fabric fact. A node that an
+earlier run provisioned then loses the `managed-fabric` label, and the Service
+VM DaemonSet pod on it is removed. The run after the reboot publishes the fact
+again. A run that fails in the read pass has the same result.
+
+#### Verify, status and uninstall
+
+`verify` re-reads each port's bit and each NIC's ATS capability before the
+fabric fact is published. `status --probe` prints one line per port and one
+per NIC. `uninstall` removes the port rules with the rest of the boot
+configuration. An `apply` without the flag writes the boot configuration again
+without them. Neither clears the bit. It is off after the next boot. The
+firmware setting stays on.
+
+#### The firmware tool comes from the node
+
+The firmware setting is read and written with the node's `mlxconfig` (MFT) or
+`mstconfig` (mstflint), under the `chroot` the node's `modprobe` runs in. The
+two take the same arguments. Both reach the firmware through the function's
+configuration space, so the function needs no driver. The tool opens the
+function through `/sys` inside the chroot, so the run first checks that the
+host root has the function's `config` file.
+
+Porting the tools' register protocol into `pcilibs-rs`, as was done for CC
+mode, was rejected. It would add a second vendor firmware protocol to that
+crate for one boolean setting.
+
+#### The flag is refused in a CC mode
+
+`--p2p-rdma` with any mode other than `off` is refused after `discover`,
+before anything is written. ATS lets the NIC present addresses as already
+translated, and the root complex forwards them without an IOMMU lookup. A
+confidential VM does not grant a device that before TDISP.
 
 ### Runtime state is not reverted on uninstall
 

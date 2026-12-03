@@ -27,6 +27,7 @@
 #
 # Optional profile fields include:
 #   bindFabric: false         # bind the NVSwitch fabric too, for a ServiceVM
+#   p2pRdma: false            # set up the GPUDirect RDMA path, mode off only
 #   ccModeOverrides: []       # modes requested through ccModeLabel on nodes
 #   ccModeLabel: nvidia.com/cc.mode
 #   ccModeStateLabel: ...     # explicit override of the unique default
