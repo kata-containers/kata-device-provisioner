@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use anyhow::{bail, Context, Result};
 use pcilibs_rs::cc::{self, CcMode, Gpu, NvSwitch, PpcieMode};
+use pcilibs_rs::Sysfs;
 
 use crate::device::{DeviceState, Provisioning};
 use crate::mode::Mode;
@@ -24,19 +25,19 @@ pub fn supports_ppcie(device_id: u16) -> bool {
 }
 
 /// Kept out of discovery: maps BAR0, needs root, wakes suspended devices.
-pub fn probe_modes(states: &mut [DeviceState]) -> HashMap<String, String> {
+pub fn probe_modes(sysfs: &Sysfs, states: &mut [DeviceState]) -> HashMap<String, String> {
     let mut failures = HashMap::new();
 
     for state in states.iter_mut() {
         let probe = || -> Result<(Option<CcMode>, Option<PpcieMode>)> {
             match state.provisioning() {
                 Some(Provisioning::NvidiaInBandCc) if state.cc_capable() => {
-                    let gpu = Gpu::open(&state.address)?;
+                    let gpu = Gpu::open_in(sysfs, &state.address)?;
                     let ppcie = gpu.supports_ppcie().then(|| gpu.query_ppcie_mode());
                     Ok((Some(gpu.query_cc_mode()?), ppcie.transpose()?))
                 }
                 Some(Provisioning::NvidiaInBandPpcie) => {
-                    let switch = NvSwitch::open(&state.address)?;
+                    let switch = NvSwitch::open_in(sysfs, &state.address)?;
                     Ok((None, Some(switch.query_ppcie_mode()?)))
                 }
                 _ => Ok((None, None)),
@@ -120,13 +121,13 @@ enum Handle {
 }
 
 impl Handle {
-    fn open(state: &DeviceState) -> Result<Option<Self>> {
+    fn open(sysfs: &Sysfs, state: &DeviceState) -> Result<Option<Self>> {
         let handle = match state.provisioning() {
             Some(Provisioning::NvidiaInBandCc) if state.cc_capable() => {
-                Self::Gpu(Box::new(Gpu::open(&state.address)?))
+                Self::Gpu(Box::new(Gpu::open_in(sysfs, &state.address)?))
             }
             Some(Provisioning::NvidiaInBandPpcie) => {
-                Self::Switch(Box::new(NvSwitch::open(&state.address)?))
+                Self::Switch(Box::new(NvSwitch::open_in(sysfs, &state.address)?))
             }
             _ => return Ok(None),
         };
@@ -173,10 +174,14 @@ pub enum Transition {
 /// all of them carry it. So the knobs go to every device first and the resets
 /// come after, which also means nothing is reset for a mode the rest of the
 /// board is not getting.
-pub fn apply(states: &[DeviceState], mode: Mode) -> Result<Vec<(String, Transition)>> {
+pub fn apply(
+    sysfs: &Sysfs,
+    states: &[DeviceState],
+    mode: Mode,
+) -> Result<Vec<(String, Transition)>> {
     let mut devices = Vec::new();
     for state in states {
-        if let Some(handle) = Handle::open(state)
+        if let Some(handle) = Handle::open(sysfs, state)
             .with_context(|| format!("{}: open for mode change", state.address))?
         {
             devices.push((state, handle));
@@ -225,9 +230,9 @@ pub fn apply(states: &[DeviceState], mode: Mode) -> Result<Vec<(String, Transiti
 }
 
 /// Re-read the hardware rather than trusting that the writes took.
-pub fn verify_mode(state: &DeviceState, mode: Mode) -> Result<()> {
+pub fn verify_mode(sysfs: &Sysfs, state: &DeviceState, mode: Mode) -> Result<()> {
     let Some(handle) =
-        Handle::open(state).with_context(|| format!("{}: open to verify", state.address))?
+        Handle::open(sysfs, state).with_context(|| format!("{}: open to verify", state.address))?
     else {
         return Ok(());
     };
@@ -265,9 +270,29 @@ fn verify(handle: &Handle, state: &DeviceState, mode: Mode) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::in_scope;
+    use pcilibs_rs::testfs;
     use rstest::rstest;
 
     const BLACKWELL: Option<PpcieMode> = None;
+
+    /// The mode is read from the tree the run was given. The fake GPU has
+    /// booted and its CC state register reads zero.
+    #[rstest]
+    fn the_probe_and_the_verify_read_the_given_sysfs() {
+        let (fake, gpu) = (testfs::fake(), "0000:65:00.0");
+        fake.add_mappable_device(gpu, 0x10de, 0x2330, 0x030200, 16 << 20);
+        let booted = cc::chip_for(0x2330).unwrap().boot_complete;
+        fake.set_register(gpu, u64::from(booted), 0xff);
+        let mut states = in_scope(&fake.sysfs).unwrap().devices;
+
+        let failures = probe_modes(&fake.sysfs, &mut states);
+
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(states[0].cc_mode, Some(CcMode::Off));
+        verify_mode(&fake.sysfs, &states[0], Mode::Off).unwrap();
+        assert!(verify_mode(&fake.sysfs, &states[0], Mode::On).is_err());
+    }
 
     #[rstest]
     #[case::already_off(CcMode::Off, Mode::Off, &[])]
