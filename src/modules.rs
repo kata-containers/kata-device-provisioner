@@ -13,18 +13,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use anyhow::{bail, Context, Result};
 use pcilibs_rs::DRIVER_VFIO_PCI_TYPE;
 use tempfile::NamedTempFile;
 
-const MODPROBE_CANDIDATES: &[&str] = &[
-    "/usr/sbin/modprobe",
-    "/sbin/modprobe",
-    "/usr/bin/modprobe",
-    "/bin/modprobe",
-];
+/// Where a distribution installs the programs this tool runs on the node,
+/// as the paths look after the chroot.
+const HOST_PROGRAM_DIRS: &[&str] = &["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
 
 /// The running kernel's alias table on the node. Read from `/proc` rather
 /// than `uname`, which in a container reports the image's idea of things.
@@ -40,12 +37,21 @@ pub fn modules_alias(host_root: &Path, proc: &Path) -> Result<PathBuf> {
 }
 
 pub fn modprobe(host_root: &Path, module: &str) -> Result<()> {
-    let modprobe = find_modprobe(host_root)?;
+    let modprobe = find_host_program(host_root, &["modprobe"], "install kmod on the node")?;
+    run_host(host_root, &modprobe, &[module])?;
 
+    Ok(())
+}
+
+/// Runs a node program after a `chroot` into the host root, so the program
+/// loads the node's libraries and reads the node's files. kata-deploy runs the
+/// host's modprobe the same way. `program` is a path [`find_host_program`]
+/// returned. Returns the program's stdout.
+pub fn run_host(host_root: &Path, program: &str, args: &[&str]) -> Result<String> {
     let root = std::ffi::CString::new(host_root.as_os_str().as_bytes())
         .with_context(|| format!("{} contains a NUL", host_root.display()))?;
-    let mut command = Command::new(&modprobe);
-    command.arg(module);
+    let mut command = Command::new(program);
+    command.args(args);
 
     // SAFETY: chroot and chdir are async-signal-safe, all pre_exec allows.
     unsafe {
@@ -60,21 +66,30 @@ pub fn modprobe(host_root: &Path, module: &str) -> Result<()> {
         });
     }
 
+    let invocation = format!("host {program} {}", args.join(" "));
     let output = command.output().with_context(|| {
         format!(
-            "run host {modprobe} for {module} after chroot to {} (needs root and CAP_SYS_CHROOT)",
+            "run {invocation} after chroot to {} (needs root and CAP_SYS_CHROOT)",
             host_root.display()
         )
     })?;
-    if output.status.success() {
-        return Ok(());
+
+    stdout(&invocation, output)
+}
+
+fn stdout(invocation: &str, output: Output) -> Result<String> {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // mlxconfig prints its errors on stdout.
+        let reason = match stderr.trim() {
+            "" => stdout.trim(),
+            stderr => stderr,
+        };
+        bail!("{invocation} failed ({}): {reason}", output.status);
     }
 
-    bail!(
-        "host modprobe failed for {module} ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    )
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 const MODULES_LOAD: &str = "etc/modules-load.d/kata-device-provisioner.conf";
@@ -307,15 +322,23 @@ fn write_with_mode(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Returned as the path looks *after* the chroot, not as it is mounted here.
-fn find_modprobe(host_root: &Path) -> Result<String> {
-    MODPROBE_CANDIDATES
+/// The first of `names` found on the node, as its path looks after the
+/// chroot. Every directory is searched for a name before the next name is
+/// tried. `hint` says what the operator does when the node has none of them.
+pub fn find_host_program(host_root: &Path, names: &[&str], hint: &str) -> Result<String> {
+    names
         .iter()
+        .flat_map(|name| {
+            HOST_PROGRAM_DIRS
+                .iter()
+                .map(move |dir| format!("{dir}/{name}"))
+        })
         .find(|path| host_root.join(path.trim_start_matches('/')).is_file())
-        .map(|path| (*path).to_string())
         .with_context(|| {
             format!(
-                "no modprobe under {}: install kmod on the node",
+                "no {} in {} under {}: {hint}",
+                names.join(" or "),
+                HOST_PROGRAM_DIRS.join(", "),
                 host_root.display()
             )
         })
@@ -345,10 +368,13 @@ mod tests {
     #[case::sbin("/sbin/modprobe")]
     #[case::usr_bin("/usr/bin/modprobe")]
     #[case::bin("/bin/modprobe")]
-    fn finds_modprobe_wherever_the_distribution_put_it(host: TempDir, #[case] path: &str) {
+    fn finds_a_program_wherever_the_distribution_put_it(host: TempDir, #[case] path: &str) {
         add_file(&host, path);
 
-        assert_eq!(find_modprobe(host.path()).unwrap(), path);
+        assert_eq!(
+            find_host_program(host.path(), &["modprobe"], "").unwrap(),
+            path
+        );
     }
 
     #[rstest]
@@ -356,21 +382,90 @@ mod tests {
         add_file(&host, "/bin/modprobe");
         add_file(&host, "/usr/sbin/modprobe");
 
-        assert_eq!(find_modprobe(host.path()).unwrap(), "/usr/sbin/modprobe");
+        assert_eq!(
+            find_host_program(host.path(), &["modprobe"], "").unwrap(),
+            "/usr/sbin/modprobe"
+        );
+    }
+
+    /// An earlier name is found first, even in a later directory.
+    #[rstest]
+    fn prefers_the_first_name_in_whichever_directory_it_is(host: TempDir) {
+        add_file(&host, "/usr/sbin/second");
+        add_file(&host, "/bin/first");
+
+        assert_eq!(
+            find_host_program(host.path(), &["first", "second"], "").unwrap(),
+            "/bin/first"
+        );
     }
 
     #[rstest]
-    fn refuses_a_host_with_no_kmod(host: TempDir) {
-        let err = find_modprobe(host.path()).unwrap_err().to_string();
+    fn a_missing_program_is_reported_with_every_name_and_the_hint(host: TempDir) {
+        let err = find_host_program(host.path(), &["first", "second"], "install both")
+            .unwrap_err()
+            .to_string();
 
-        assert!(err.contains("install kmod"), "{err}");
+        assert!(
+            err.starts_with("no first or second in /usr/sbin, "),
+            "{err}"
+        );
+        assert!(err.ends_with(": install both"), "{err}");
     }
 
     #[rstest]
     fn a_directory_named_modprobe_is_not_a_modprobe(host: TempDir) {
         fs::create_dir_all(host.path().join("sbin/modprobe")).unwrap();
 
-        assert!(find_modprobe(host.path()).is_err());
+        assert!(find_host_program(host.path(), &["modprobe"], "").is_err());
+    }
+
+    /// Without root the chroot fails. With root the empty host root has no
+    /// such program. Nothing is executed in either case.
+    #[rstest]
+    fn a_program_that_cannot_be_started_is_reported_with_its_arguments(host: TempDir) {
+        let err = run_host(host.path(), "/usr/sbin/modprobe", &["vfio_pci"])
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("host /usr/sbin/modprobe vfio_pci"), "{err}");
+        assert!(err.contains(&host.path().display().to_string()), "{err}");
+    }
+
+    /// modprobe prints its error on stderr. mlxconfig prints it on stdout.
+    #[rstest]
+    #[case::succeeded(0, "out\n", "a warning\n", Ok("out\n"))]
+    #[case::failed(
+        1 << 8,
+        "out\n",
+        "modprobe: FATAL: Module vfio_pci not found\n",
+        Err("(exit status: 1): modprobe: FATAL: Module vfio_pci not found")
+    )]
+    #[case::failed_with_the_reason_on_stdout(
+        3 << 8,
+        "-E- Failed to open the device\n",
+        "",
+        Err("(exit status: 3): -E- Failed to open the device")
+    )]
+    fn the_exit_status_decides_between_stdout_and_an_error(
+        #[case] wait_status: i32,
+        #[case] printed: &str,
+        #[case] stderr: &str,
+        #[case] expected: Result<&str, &str>,
+    ) {
+        use std::os::unix::process::ExitStatusExt;
+        let output = Output {
+            status: std::process::ExitStatus::from_raw(wait_status),
+            stdout: printed.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+
+        let outcome = stdout("host /usr/sbin/tool", output).map_err(|e| e.to_string());
+
+        let expected = expected
+            .map(str::to_string)
+            .map_err(|reason| format!("host /usr/sbin/tool failed {reason}"));
+        assert_eq!(outcome, expected);
     }
 
     #[fixture]
