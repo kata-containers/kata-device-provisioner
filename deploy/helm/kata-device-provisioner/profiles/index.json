@@ -15,7 +15,7 @@
           "name": "HGX-Hx00",
           "ccMode": "off",
           "valuesFile": "profiles/HGX-Hx00.values.yaml",
-          "valuesSha256": "f9f5af38dfc3e38b1317a1795a1b0cd61b7b384faff8d2dbb05f214a8f701bd4"
+          "valuesSha256": "f3ecc0d1d900ce8d9ab4d299f27e31667f333383296971c22ec282c19147d3e2"
         },
         {
           "name": "HGX-Hx00-PPCIE",
@@ -37,7 +37,7 @@
           "name": "HGX-Bx00",
           "ccMode": "off",
           "valuesFile": "profiles/HGX-Bx00.values.yaml",
-          "valuesSha256": "1bfdeb805dc6e0fb2c16de79c78b4e81aa68477a759424a4ceb87eec8190bdf3"
+          "valuesSha256": "66c38bb32c943df948e35cb7121b0ece1f8560b67bf24ddbe38c30d517d99400"
         },
         {
           "name": "HGX-Bx00-CC",

@@ -241,6 +241,14 @@ spec.template.spec.nodeName.
 {{- if lt (int $root.Values.job.ttlSecondsAfterFinished) 60 -}}
 {{- fail (printf "job.ttlSecondsAfterFinished is %v, too short for the dispatcher to observe a per-node Job finishing: the Job is deleted before it is next polled and its node is reported as failed even though its run succeeded. Use 60 or more." $root.Values.job.ttlSecondsAfterFinished) -}}
 {{- end -}}
+{{- if and $root.Values.p2pRdma (eq $stage "provision") -}}
+{{- if ne .ccMode "off" -}}
+{{- /* apply returns an error for this combination on every node. This check
+       fails the release before the dispatcher creates a Job. */ -}}
+{{- $source := ternary "ccMode is" "ccModeOverrides contains" (eq .ccMode (include "kata-device-provisioner.ccMode" $root)) -}}
+{{- fail (printf "profiles.%s: p2pRdma is true and %s %s. apply --p2p-rdma fails in every mode other than off. A NIC with ATS marks its addresses as translated and the root complex forwards them without an IOMMU lookup. A confidential VM does not grant a device that before TDISP. Set p2pRdma to false, or keep every mode of the profile off." $root.profileName $source .ccMode) -}}
+{{- end -}}
+{{- end -}}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -322,6 +330,9 @@ spec:
             - "--mode={{ .ccMode }}"
 {{- if $root.Values.bindFabric }}
             - "--bind-fabric"
+{{- end }}
+{{- if $root.Values.p2pRdma }}
+            - "--p2p-rdma"
 {{- end }}
 {{- end }}
             - "--host-root=/host"

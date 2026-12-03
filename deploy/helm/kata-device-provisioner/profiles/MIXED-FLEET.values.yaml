@@ -36,6 +36,7 @@ profiles:
   #   enabled: true
   #   bindFabric: true
   #   ccMode: "off"
+  #   p2pRdma: true
   #   nodeFeatureRule:
   #     enabled: true
   #   nodeSelector:
@@ -67,6 +68,7 @@ profiles:
   #   enabled: true
   #   bindFabric: true
   #   ccMode: "off"
+  #   p2pRdma: true
   #   nodeFeatureRule:
   #     enabled: true
   #   nodeSelector:
