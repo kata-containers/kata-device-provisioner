@@ -144,7 +144,7 @@ fn status(probe: bool, all: bool, sysfs: &Sysfs) -> Result<()> {
 
     let failures = if probe {
         host::check_probeable(sysfs)?;
-        nvidia::probe_modes(&mut states)
+        nvidia::probe_modes(sysfs, &mut states)
     } else {
         Default::default()
     };
@@ -231,7 +231,7 @@ fn provision(mode: Mode, bind_fabric: bool, roots: &Roots) -> Result<()> {
     drivers::verify_groups(&sysfs, &node.devices, fabric)?;
 
     // Re-read in `nvidia::apply`: hardware may change after this safety check.
-    let unreadable = nvidia::probe_modes(&mut node.devices);
+    let unreadable = nvidia::probe_modes(&sysfs, &mut node.devices);
     let states = &node.devices;
 
     // Before any reset, so a missing driver is not found out half way through.
@@ -248,7 +248,7 @@ fn provision(mode: Mode, bind_fabric: bool, roots: &Roots) -> Result<()> {
     // option names as it loads.
     let targets = drivers::load(&sysfs, &roots.host_root, &planned)?;
 
-    mode_stage(states, mode)?;
+    mode_stage(&sysfs, states, mode)?;
 
     // Before binding, so a crash leaves a node that comes back bound.
     persist(&roots.host_root, &targets)?;
@@ -386,14 +386,14 @@ fn verify_capable(states: &[DeviceState], mode: Mode) -> Result<()> {
     Ok(())
 }
 
-fn mode_stage(states: &[DeviceState], mode: Mode) -> Result<()> {
+fn mode_stage(sysfs: &Sysfs, states: &[DeviceState], mode: Mode) -> Result<()> {
     for state in states {
         if state.provisioning() == Some(Provisioning::NvidiaInBandCc) && !state.cc_capable() {
             println!("{}: no CC support, bind only", state.address);
         }
     }
 
-    for (address, transition) in nvidia::apply(states, mode)? {
+    for (address, transition) in nvidia::apply(sysfs, states, mode)? {
         let target = target_of(states, &address, mode);
         match transition {
             Transition::AlreadySet => println!("{address}: already {target}"),
@@ -426,7 +426,7 @@ fn verify(sysfs: &Sysfs, mode: Mode, targets: &[Target]) -> Result<()> {
     // A stage reports what it asked for; this reports what is true.
     for target in targets {
         vfio::verify_bound(sysfs, &target.state.address, &target.driver)?;
-        nvidia::verify_mode(target.state, mode)?;
+        nvidia::verify_mode(sysfs, target.state, mode)?;
     }
 
     Ok(())
@@ -872,7 +872,7 @@ mod tests {
             assert_eq!(fake.driver_override(&state.address).trim(), "vfio-pci");
             fake.add_device(&state.address, Some("vfio-pci"));
             vfio::verify_bound(&fake.sysfs, &state.address, "vfio-pci").unwrap();
-            nvidia::verify_mode(state, Mode::On).unwrap();
+            nvidia::verify_mode(&fake.sysfs, state, Mode::On).unwrap();
         }
         assert!(vfio::current_driver(&fake.sysfs, "0000:06:00.0").is_none());
         assert!(vfio::current_driver(&fake.sysfs, "0000:05:00.2").is_none());
