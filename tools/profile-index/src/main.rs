@@ -98,8 +98,11 @@ fn generate(profiles: &Path, check: bool) -> Result<()> {
             let values_file = format!("profiles/{name}.values.yaml");
             let content = fs::read_to_string(profiles.join(format!("{name}.values.yaml")))
                 .with_context(|| format!("read {values_file}"))?;
-            let values: Values =
-                serde_yaml::from_str(&content).with_context(|| format!("parse {values_file}"))?;
+            let mut options = serde_saphyr::Options::default();
+            options.strict_booleans = true;
+            options.leading_zero_numbers_as_strings = true;
+            let values: Values = serde_saphyr::from_str_with_options(&content, options)
+                .with_context(|| format!("parse {values_file}"))?;
             if values.profiles.len() != 1 {
                 bail!("{values_file} must contain one profile");
             }
@@ -222,14 +225,26 @@ mod tests {
     }
 
     #[rstest]
-    fn checks_stale_output_and_setting_changes(node: TempDir) {
+    #[case::integers("2", "3")]
+    #[case::leading_zero_and_float("0755", "755.0")]
+    fn checks_stale_output_and_setting_changes(
+        node: TempDir,
+        #[case] initial: &str,
+        #[case] updated: &str,
+    ) {
+        let values = node.path().join("H100.values.yaml");
+        fs::write(
+            &values,
+            VALUES.replace("parallelism: 2", &format!("parallelism: {initial}")),
+        )
+        .unwrap();
         generate(node.path(), false).unwrap();
         let first = fs::read_to_string(node.path().join("index.json")).unwrap();
         generate(node.path(), true).unwrap();
 
         fs::write(
-            node.path().join("H100.values.yaml"),
-            VALUES.replace("parallelism: 2", "parallelism: 3"),
+            values,
+            VALUES.replace("parallelism: 2", &format!("parallelism: {updated}")),
         )
         .unwrap();
         let error = generate(node.path(), true).unwrap_err();
