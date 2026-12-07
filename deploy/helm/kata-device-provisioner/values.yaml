@@ -109,7 +109,7 @@ job:
   # touch the hardware carry no token at all.
   dispatcherImage:
     reference: ghcr.io/kata-containers/k8s-job-dispatcher
-    tag: "0.4.0"
+    tag: "0.5.0"
 
   # How many nodes are provisioned at once. Deliberately low: a CC mode change
   # resets the GPU, so this paces how much of the fleet loses its accelerators
