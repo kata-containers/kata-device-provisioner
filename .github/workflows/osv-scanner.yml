@@ -6,6 +6,7 @@ name: OSV-Scanner
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened]
   merge_group:
     branches: [main]
   schedule:
@@ -35,7 +36,7 @@ jobs:
       actions: read
       security-events: write
     if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
-    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
     with:
       scan-args: |-
         -r
