@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::{Context, Result};
+use pcilibs_rs::catalog::PciIdentity;
 use pcilibs_rs::cc::{CcMode, PpcieMode};
 use pcilibs_rs::{is_passthrough_capable_class, PCIDeviceManager};
 
@@ -103,6 +104,9 @@ pub struct DeviceState {
     pub row: Option<&'static DeviceRow>,
     /// `None` means no in-band CC support.
     pub cc_chip: Option<&'static str>,
+    /// Catalog match for a PCIe GPU without CC support. Keep the subsystem IDs
+    /// for the boot rule. `None` means the catalog fallback is unavailable.
+    pub(crate) catalog_pcie: Option<PciIdentity>,
     /// `None` unless the caller probed.
     pub cc_mode: Option<CcMode>,
     /// `None` unless the caller probed.
@@ -202,6 +206,13 @@ pub fn discover(sysfs: &Sysfs) -> Result<Node> {
             let row = row_for(dev.vendor, dev.class).filter(|row| {
                 row.provisioning != Provisioning::FabricManagement || fabric.contains(&dev.address)
             });
+            let is_gpu = row.is_some_and(|row| row.provisioning == Provisioning::NvidiaInBandCc);
+            let cc_chip = is_gpu.then(|| nvidia::cc_chip(dev.device)).flatten();
+            let catalog_pcie = if is_gpu && cc_chip.is_none() {
+                nvidia::catalog_pcie_identity(&dev)
+            } else {
+                None
+            };
             DeviceState {
                 vendor: dev.vendor,
                 device_id: dev.device,
@@ -211,11 +222,8 @@ pub fn discover(sysfs: &Sysfs) -> Result<Node> {
                 iommu_group: u32::try_from(dev.iommu_group).ok(),
                 numa_node: dev.numa_node,
                 row,
-                cc_chip: match row.map(|row| row.provisioning) {
-                    Some(Provisioning::NvidiaInBandCc) => nvidia::cc_chip(dev.device),
-                    Some(Provisioning::NvidiaInBandPpcie | Provisioning::FabricManagement)
-                    | None => None,
-                },
+                cc_chip,
+                catalog_pcie,
                 cc_mode: None,
                 ppcie_mode: None,
                 address: dev.address,

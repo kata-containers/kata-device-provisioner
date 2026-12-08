@@ -42,7 +42,11 @@ fn verify_generic_vfio(alias: &Path, state: &DeviceState) -> Result<()> {
             state.vendor,
             state.device_id
         ),
-        Some(Provisioning::NvidiaInBandCc) if state.cc_capable() => Ok(()),
+        Some(Provisioning::NvidiaInBandCc)
+            if state.cc_capable() || state.catalog_pcie.is_some() =>
+        {
+            Ok(())
+        }
         Some(Provisioning::NvidiaInBandCc) | None => bail!(
             "no vfio variant driver claims {:04x}:{:04x}, and generic vfio-pci is not known to \
              be safe for it",
@@ -360,6 +364,8 @@ pub(crate) mod tests {
     #[case::h100(H100)]
     #[case::b200(B200)]
     #[case::rtx_pro_6000(GB202)]
+    #[case::t4((0x1eb8, 0x030200))]
+    #[case::t4_32gb((0x1eb9, 0x030200))]
     #[case::nvswitch(NVSWITCH)]
     fn supported_noncoherent_devices_need_no_specific_vfio_alias(
         sysfs: Fake,
@@ -375,6 +381,25 @@ pub(crate) mod tests {
             module_for(alias_file.path(), &states[0]).unwrap(),
             "vfio_pci"
         );
+    }
+
+    #[rstest]
+    #[case::t4g(0x10de, 0x157d, true)]
+    #[case::wrong_subsystem_vendor(0x17aa, 0x157d, false)]
+    #[case::wrong_subsystem_device(0x10de, 0xffff, false)]
+    fn t4g_requires_the_catalogued_subsystem(
+        sysfs: Fake,
+        alias_file: tempfile::NamedTempFile,
+        #[case] vendor: u16,
+        #[case] device: u16,
+        #[case] supported: bool,
+    ) {
+        let states = node(&sysfs, &[(0x1eb4, 0x030200)]);
+        let path = sysfs.device(&states[0].address);
+        fs::write(path.join("subsystem_vendor"), format!("{vendor:#06x}")).unwrap();
+        fs::write(path.join("subsystem_device"), format!("{device:#06x}")).unwrap();
+        let states = in_scope(&sysfs.sysfs).unwrap().devices;
+        assert_eq!(module_for(alias_file.path(), &states[0]).is_ok(), supported);
     }
 
     #[rstest]

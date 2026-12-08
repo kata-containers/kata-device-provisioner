@@ -9,8 +9,9 @@
 use std::collections::HashMap;
 
 use anyhow::{bail, Context, Result};
+use pcilibs_rs::catalog::{Attachment, Catalog, DeviceKind, PciIdentity};
 use pcilibs_rs::cc::{self, CcMode, Gpu, NvSwitch, PpcieMode};
-use pcilibs_rs::Sysfs;
+use pcilibs_rs::{attr_hex, PCIDevice, Sysfs};
 
 use crate::device::{DeviceState, Provisioning};
 use crate::mode::Mode;
@@ -22,6 +23,18 @@ pub fn cc_chip(device_id: u16) -> Option<&'static str> {
 
 pub fn supports_ppcie(device_id: u16) -> bool {
     cc::chip_for(device_id).is_some_and(|chip| chip.hopper)
+}
+
+pub(crate) fn catalog_pcie_identity(dev: &PCIDevice) -> Option<PciIdentity> {
+    let subsystem_id = |name| u16::try_from(attr_hex(&dev.device_path, name).ok()?).ok();
+    let id = PciIdentity::new(
+        dev.vendor,
+        dev.device,
+        subsystem_id("subsystem_vendor")?,
+        subsystem_id("subsystem_device")?,
+    );
+    let properties = Catalog::builtin().lookup(id)?;
+    (properties.kind == DeviceKind::Gpu && properties.attachment == Attachment::Pcie).then_some(id)
 }
 
 /// Kept out of discovery: maps BAR0, needs root, wakes suspended devices.

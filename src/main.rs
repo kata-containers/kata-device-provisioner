@@ -345,6 +345,13 @@ fn persist<'a>(
             scope: match target.state.provisioning() {
                 // A management PF shares its ids with the node's data-path NICs.
                 Some(Provisioning::FabricManagement) => modules::Scope::Address,
+                Some(Provisioning::NvidiaInBandCc)
+                    if !modules::needs_driver_override(&target.module) =>
+                {
+                    target.state.catalog_pcie.map_or(modules::Scope::Ids, |id| {
+                        modules::Scope::Subsystem(id, target.state.class)
+                    })
+                }
                 Some(Provisioning::NvidiaInBandCc | Provisioning::NvidiaInBandPpcie) | None => {
                     modules::Scope::Ids
                 }
