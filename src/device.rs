@@ -415,11 +415,7 @@ pub(crate) mod tests {
         ] {
             fake.add_connectx(bdf, marker);
         }
-        std::os::unix::fs::symlink(
-            fake.device("0000:05:00.0"),
-            fake.device("0000:05:00.2").join("physfn"),
-        )
-        .unwrap();
+        fake.set_physfn("0000:05:00.2", "0000:05:00.0");
         fake
     }
 
