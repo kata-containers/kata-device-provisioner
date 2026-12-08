@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
+use pcilibs_rs::pcie::SwitchPort;
 use pcilibs_rs::DRIVER_VFIO_PCI_TYPE;
 use tempfile::NamedTempFile;
 
@@ -80,9 +81,10 @@ pub fn modprobe(host_root: &Path, module: &str) -> Result<()> {
 const MODULES_LOAD: &str = "etc/modules-load.d/kata-device-provisioner.conf";
 const MODPROBE: &str = "etc/modprobe.d/kata-device-provisioner.conf";
 const UDEV_RULES: &str = "etc/udev/rules.d/71-kata-device-provisioner.rules";
-/// The program the udev rules run: a copy of this binary, run as `probe`. It
-/// is in `/etc` beside the rules because that is on the root filesystem when
-/// udev replays the add events, and writable on a node whose `/usr` is not.
+/// The program the udev rules run: a copy of this binary, run as `probe` or
+/// as `direct-translated`. It is in `/etc` beside the rules because that is on
+/// the root filesystem when udev replays the add events, and writable on a
+/// node whose `/usr` is not.
 const PROBE: &str = "etc/kata-device-provisioner/kata-device-provisioner";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,8 +145,17 @@ fn load_and_probe(module: &str) -> String {
 /// and a udev rule carries whatever needs `driver_override`. Nothing runs as a
 /// service and nothing gates the kubelet.
 ///
+/// The kernel writes its own ACS bits when it enumerates a switch port, and
+/// the port's udev `add` event follows. A rule on that event for each of
+/// `ports` runs the installed binary, which sets Direct Translated P2P again
+/// with the write `apply` does.
+///
 /// Returns the devices the rule is carrying.
-pub fn persist(host_root: &Path, claims: &[Claim]) -> Result<Vec<String>> {
+pub fn persist<'a>(
+    host_root: &Path,
+    claims: &[Claim],
+    ports: impl IntoIterator<Item = &'a SwitchPort>,
+) -> Result<Vec<String>> {
     // No `vfio_iommu_type1` entry: CONFIG_IOMMUFD_VFIO_CONTAINER kernels have
     // no such module and systemd-modules-load fails on it. It is a softdep of
     // `vfio`, so modprobe loads it where it exists.
@@ -198,6 +209,14 @@ pub fn persist(host_root: &Path, claims: &[Claim]) -> Result<Vec<String>> {
                 overridden.push(address);
             }
         }
+    }
+    for port in ports {
+        let address = pcilibs_rs::normalize_bdf(&port.address)
+            .with_context(|| format!("invalid PCI address {}", port.address))?;
+        // The other ports of the switch have the same ids, so the address is
+        // part of the match.
+        let add = selector("add", port.vendor, port.device, Some(&address));
+        rules.push(format!("{add}, RUN+=\"/{PROBE} direct-translated %k\"\n"));
     }
     ids.sort();
     ids.dedup();
@@ -322,19 +341,21 @@ fn find_modprobe(host_root: &Path) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use pcilibs_rs::pcie::Acs;
+    use pcilibs_rs::testfs::switch_path::{KERNEL_ACS_CTRL, PORT_ACS_CAP};
     use pcilibs_rs::testfs::{self, Fake};
     use rstest::{fixture, rstest};
     use std::fs;
     use tempfile::TempDir;
 
     #[fixture]
-    fn host() -> TempDir {
+    pub(crate) fn host() -> TempDir {
         tempfile::tempdir().unwrap()
     }
 
-    fn add_file(root: &TempDir, path: &str) {
+    pub(crate) fn add_file(root: &TempDir, path: &str) {
         let path = root.path().join(path.trim_start_matches('/'));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, "#!/bin/sh\n").unwrap();
@@ -408,7 +429,7 @@ mod tests {
             claim("0000:06:00.0", 0x22a3, "vfio_pci"),
         ];
 
-        assert!(persist(host.path(), &devices).unwrap().is_empty());
+        assert!(persist(host.path(), &devices, &[]).unwrap().is_empty());
 
         // One entry for vfio_pci, not one per spelling of it.
         assert_eq!(read(&host, MODULES_LOAD), "vfio_pci\n");
@@ -426,11 +447,11 @@ mod tests {
     fn a_rewrite_replaces_the_file_and_leaves_no_temporary_file(host: TempDir) {
         let devices = [claim("0000:65:00.0", 0x2330, "vfio_pci")];
         let path = host.path().join(MODPROBE);
-        persist(host.path(), &devices).unwrap();
+        persist(host.path(), &devices, &[]).unwrap();
         fs::write(&path, "stale\n").unwrap();
         let before = fs::File::open(&path).unwrap();
 
-        persist(host.path(), &devices).unwrap();
+        persist(host.path(), &devices, &[]).unwrap();
 
         assert_eq!(std::io::read_to_string(before).unwrap(), "stale\n");
         assert_eq!(
@@ -452,7 +473,7 @@ mod tests {
             claim("0000:65:00.0", 0x2330, "vfio_pci"),
         ];
 
-        let overridden = persist(host.path(), &devices).unwrap();
+        let overridden = persist(host.path(), &devices, &[]).unwrap();
 
         assert_eq!(overridden, ["0009:01:00.0"]);
         assert_eq!(
@@ -489,10 +510,10 @@ mod tests {
     fn installs_the_running_binary_for_the_rules_to_run(host: TempDir) {
         let devices = [claim("0009:01:00.0", 0x2342, "nvgrace_gpu_vfio_pci")];
         let probe = host.path().join(PROBE);
-        persist(host.path(), &devices).unwrap();
+        persist(host.path(), &devices, &[]).unwrap();
         fs::write(&probe, "stale").unwrap();
 
-        persist(host.path(), &devices).unwrap();
+        persist(host.path(), &devices, &[]).unwrap();
 
         assert_eq!(
             fs::read(&probe).unwrap(),
@@ -513,13 +534,86 @@ mod tests {
         persist(
             host.path(),
             &[claim("0009:01:00.0", 0x2342, "nvgrace_gpu_vfio_pci")],
+            &[],
         )
         .unwrap();
 
-        persist(host.path(), &[claim("0000:65:00.0", 0x2330, "vfio_pci")]).unwrap();
+        persist(
+            host.path(),
+            &[claim("0000:65:00.0", 0x2330, "vfio_pci")],
+            &[],
+        )
+        .unwrap();
 
         assert!(!host.path().join(UDEV_RULES).exists());
         assert!(!host.path().join(PROBE).exists());
+    }
+
+    /// `persist` reads the address and the IDs of a port. It never reads the
+    /// ACS registers.
+    fn port(address: &str) -> SwitchPort {
+        SwitchPort {
+            address: address.to_string(),
+            vendor: 0x15b3,
+            device: 0x197c,
+            acs: Acs {
+                cap: PORT_ACS_CAP,
+                ctrl: KERNEL_ACS_CTRL,
+            },
+        }
+    }
+
+    /// `ids=` in modprobe.d claims the GPU, so the port rule is the only rule
+    /// and the only reason the binary is on the node.
+    #[rstest]
+    #[case::uninstall(unpersist)]
+    #[case::a_run_without_ports(|host: &Path| persist(host, &[], &[]).map(drop))]
+    fn a_port_rule_alone_installs_the_binary_and_both_are_removed_together(
+        host: TempDir,
+        #[case] undo: fn(&Path) -> Result<()>,
+    ) {
+        let devices = [claim("0000:65:00.0", 0x2330, "vfio_pci")];
+
+        persist(host.path(), &devices, &[port("0000:16:00.0")]).unwrap();
+
+        assert_eq!(
+            read(&host, UDEV_RULES),
+            "ACTION==\"add\", SUBSYSTEM==\"pci\", KERNEL==\"0000:16:00.0\", \
+             ATTR{vendor}==\"0x15b3\", ATTR{device}==\"0x197c\", \
+             RUN+=\"/etc/kata-device-provisioner/kata-device-provisioner direct-translated %k\"\n"
+        );
+        assert!(host.path().join(PROBE).is_file());
+
+        undo(host.path()).unwrap();
+
+        assert!(!host.path().join(UDEV_RULES).exists());
+        assert!(!host.path().join(PROBE).exists());
+    }
+
+    /// The port rules come after the claim rules. A port given under two
+    /// spellings of its address has one rule.
+    #[rstest]
+    fn port_rules_follow_the_claim_rules(host: TempDir) {
+        let devices = [claim("0009:01:00.0", 0x2342, "nvgrace_gpu_vfio_pci")];
+        let ports = [port("16:00.0"), port("0000:16:00.0"), port("0000:16:01.0")];
+
+        persist(host.path(), &devices, &ports).unwrap();
+
+        let rules = read(&host, UDEV_RULES);
+        let lines: Vec<&str> = rules.lines().collect();
+        assert_eq!(lines.len(), 3, "{rules}");
+        assert!(lines[0].contains("probe %k"), "{rules}");
+        assert!(lines[1].contains("KERNEL==\"0000:16:00.0\""), "{rules}");
+        assert!(lines[2].contains("KERNEL==\"0000:16:01.0\""), "{rules}");
+    }
+
+    /// The address is written into a rule file that udev parses.
+    #[rstest]
+    fn an_invalid_port_address_writes_no_rule_file(host: TempDir) {
+        let err = persist(host.path(), &[], &[port("16:00.0\", RUN+=\"/bin/true")]).unwrap_err();
+
+        assert!(err.to_string().contains("invalid PCI address"), "{err}");
+        assert!(!host.path().join(UDEV_RULES).exists());
     }
 
     /// Pinned verbatim. The match, override and load clauses were validated on
@@ -565,7 +659,7 @@ mod tests {
             claim("0019:01:00.0", 0x2342, "nvgrace_gpu_vfio_pci"),
         ];
 
-        persist(host.path(), &devices).unwrap();
+        persist(host.path(), &devices, &[]).unwrap();
 
         assert_eq!(read(&host, UDEV_RULES).lines().count(), 1);
     }
@@ -576,6 +670,7 @@ mod tests {
         persist(
             host.path(),
             &[claim("0009:01:00.0", 0x2342, "nvgrace_gpu_vfio_pci")],
+            &[],
         )
         .unwrap();
 
@@ -590,7 +685,12 @@ mod tests {
     /// No rule file at all, rather than an empty one.
     #[rstest]
     fn writes_no_rule_when_nothing_needs_an_override(host: TempDir) {
-        persist(host.path(), &[claim("0000:65:00.0", 0x2330, "vfio_pci")]).unwrap();
+        persist(
+            host.path(),
+            &[claim("0000:65:00.0", 0x2330, "vfio_pci")],
+            &[],
+        )
+        .unwrap();
 
         assert!(!host.path().join(UDEV_RULES).exists());
     }
@@ -601,7 +701,7 @@ mod tests {
             claim("0000:65:00.0", 0x2330, "vfio_pci"),
             claim("0009:01:00.0", 0x2342, "nvgrace_gpu_vfio_pci"),
         ];
-        persist(host.path(), &devices).unwrap();
+        persist(host.path(), &devices, &[]).unwrap();
 
         unpersist(host.path()).unwrap();
         unpersist(host.path()).unwrap();
@@ -641,7 +741,7 @@ mod tests {
                 scope: Scope::Address,
             })
             .collect();
-        assert_eq!(persist(host.path(), &claims).unwrap().len(), 2);
+        assert_eq!(persist(host.path(), &claims, &[]).unwrap().len(), 2);
         assert!(read(&host, MODPROBE).is_empty());
         let rules = read(&host, UDEV_RULES);
         assert_eq!(rules.lines().count(), 4);

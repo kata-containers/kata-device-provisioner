@@ -51,6 +51,11 @@ then refused, never bound. Every HGX profile sets `bindFabric: true`, which
 binds the whole fabric for a ServiceVM alongside the GPUs, in CC mode or not;
 the mechanism is in the [README](../../../../README.md).
 
+`HGX-Hx00` and `HGX-Bx00` set `p2pRdma: true`, which passes the `--p2p-rdma`
+flag the [README](../../../../README.md) describes. The flag is refused in a
+CC mode, so a profile that sets it with a mode other than `off` in `ccMode` or
+`ccModeOverrides` fails at `helm install`.
+
 GH200 and GB200/GB300 fall inside the Hopper and Blackwell chip families but
 are excluded from the HGX profiles: a Grace superchip is a different machine,
 its GPUs coherently attached, and CC needs support from the CPU as well, which

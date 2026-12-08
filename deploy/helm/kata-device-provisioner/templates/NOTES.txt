@@ -19,7 +19,13 @@ See what it did:
   kubectl get nodes -L {{ .Values.ccModeStateLabel }}
 
 A node is provisioned when it carries that label. If one is missing, its Job's
+{{- if .Values.p2pRdma }}
+log names the device and the reason. A run that found a ConnectX without ATS
+printed the `mlxconfig` command that turns it on. Run it, reboot that node and
+run `helm upgrade` again.
+{{- else }}
 log names the device and the reason; nothing was changed on a node that failed.
+{{- end }}
 
 `helm uninstall` removes the boot configuration and labels, but leaves live
 bindings and CC mode unchanged so running workloads are not disrupted and normal

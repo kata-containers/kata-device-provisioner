@@ -13,6 +13,7 @@ mod nfd;
 #[cfg(test)]
 mod node_feature_rule;
 mod nvidia;
+mod p2p;
 mod probe;
 
 use std::collections::HashMap;
@@ -21,6 +22,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use pcilibs_rs::cc;
+use pcilibs_rs::pcie::SwitchPort;
 
 use crate::device::{discover, in_scope, DeviceState, Provisioning};
 use crate::drivers::{Planned, Target};
@@ -64,8 +66,8 @@ impl Roots {
 enum Command {
     /// Report the node's passthrough devices and their provisioning state.
     Status {
-        /// Read the live CC mode. Requires root, maps BAR0, wakes suspended
-        /// devices.
+        /// Read the live CC mode and the state of the GPUDirect RDMA path.
+        /// Requires root, maps BAR0, wakes suspended devices.
         #[arg(long)]
         probe: bool,
 
@@ -90,6 +92,11 @@ enum Command {
         #[arg(long)]
         bind_fabric: bool,
 
+        /// Set up the PCIe path GPUDirect RDMA takes between a GPU and the
+        /// ConnectX NIC beside it. Refused with a mode other than off.
+        #[arg(long)]
+        p2p_rdma: bool,
+
         #[command(flatten)]
         roots: Roots,
     },
@@ -111,16 +118,32 @@ enum Command {
         #[command(flatten)]
         roots: Roots,
     },
+
+    /// Set Direct Translated P2P on one switch port. The udev rules `apply`
+    /// writes run this at boot. It is not an operator command.
+    #[command(hide = true)]
+    DirectTranslated {
+        /// The port's PCI address, udev's `%k`.
+        address: String,
+
+        #[command(flatten)]
+        roots: Roots,
+    },
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    run(Cli::parse())
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
         Command::Status { probe, all, roots } => status(probe, all, &roots.sysfs()),
         Command::Apply {
             mode,
             bind_fabric,
+            p2p_rdma,
             roots,
-        } => apply(mode, bind_fabric, &roots),
+        } => apply(mode, bind_fabric, p2p_rdma, &roots),
         Command::Uninstall { roots } => uninstall(&roots),
         Command::Probe { address, roots } => probe::run(
             &roots.sysfs(),
@@ -129,6 +152,9 @@ fn main() -> Result<()> {
             probe::DEADLINE,
             probe::INTERVAL,
         ),
+        Command::DirectTranslated { address, roots } => {
+            p2p::set_direct_translated(&roots.sysfs(), &address)
+        }
     }
 }
 
@@ -193,6 +219,10 @@ fn status(probe: bool, all: bool, sysfs: &Sysfs) -> Result<()> {
         println!("fabric: {}", node.fabric.join(", "));
     }
 
+    if probe {
+        p2p::print_report(sysfs, &states);
+    }
+
     for (address, err) in &failures {
         eprintln!("{address}: CC mode unreadable: {err}");
     }
@@ -200,8 +230,8 @@ fn status(probe: bool, all: bool, sysfs: &Sysfs) -> Result<()> {
     Ok(())
 }
 
-fn apply(mode: Mode, bind_fabric: bool, roots: &Roots) -> Result<()> {
-    let outcome = provision(mode, bind_fabric, roots);
+fn apply(mode: Mode, bind_fabric: bool, p2p_rdma: bool, roots: &Roots) -> Result<()> {
+    let outcome = provision(mode, bind_fabric, p2p_rdma, roots);
     if outcome.is_err() {
         // A failed run must not leave an earlier positive fact behind.
         if let Err(err) = nfd::remove(&roots.host_root) {
@@ -214,7 +244,7 @@ fn apply(mode: Mode, bind_fabric: bool, roots: &Roots) -> Result<()> {
 /// The fabric fact is withdrawn before the first device write and kept through
 /// a converged run: NFD would otherwise drop the label for the length of a
 /// no-op, and a ServiceVM scheduled on it would be evicted for nothing.
-fn provision(mode: Mode, bind_fabric: bool, roots: &Roots) -> Result<()> {
+fn provision(mode: Mode, bind_fabric: bool, p2p_rdma: bool, roots: &Roots) -> Result<()> {
     let sysfs = roots.sysfs();
 
     host::check(&sysfs)?;
@@ -224,6 +254,7 @@ fn provision(mode: Mode, bind_fabric: bool, roots: &Roots) -> Result<()> {
         bail!("no devices in scope: this node was selected for provisioning but has none");
     }
 
+    p2p::verify_mode(p2p_rdma, mode)?;
     // Across every device before any is touched: refuse whole, not half.
     verify_capable(&node.devices, mode)?;
     let fabric = Destination::of(mode, bind_fabric);
@@ -237,21 +268,27 @@ fn provision(mode: Mode, bind_fabric: bool, roots: &Roots) -> Result<()> {
     // Before any reset, so a missing driver is not found out half way through.
     let planned = drivers::plan(&roots.host_root, &roots.proc, states, fabric)?;
     drivers::verify_bindable(&sysfs, &planned)?;
+    let seeds = planned.iter().filter(|d| p2p_rdma && d.module.is_some());
+    let p2p = p2p::preflight(&sysfs, seeds.map(|d| d.state))?;
 
     let changing = writable(&sysfs, &planned, mode, &unreadable);
     idle::verify(&roots.proc, &roots.dev_vfio, &sysfs, &changing)?;
-    if !changing.is_empty() {
+    if !changing.is_empty() || p2p.writes() {
         nfd::remove(&roots.host_root)?;
     }
 
-    // The first write to the node: `vfio-pci` binds the ids a saved `ids=`
-    // option names as it loads.
+    // Before the module load. A port write that fails then leaves no GPU
+    // reset and nothing bound.
+    p2p::apply(&sysfs, &p2p)?;
+
+    // `vfio-pci` binds the ids a saved `ids=` option names as it loads, so
+    // this is the first bind of the run.
     let targets = drivers::load(&sysfs, &roots.host_root, &planned)?;
 
     mode_stage(&sysfs, states, mode)?;
 
     // Before binding, so a crash leaves a node that comes back bound.
-    persist(&roots.host_root, &targets)?;
+    persist(&roots.host_root, &targets, p2p.capable())?;
 
     for target in &targets {
         let (address, driver) = (&target.state.address, &target.driver);
@@ -263,7 +300,7 @@ fn provision(mode: Mode, bind_fabric: bool, roots: &Roots) -> Result<()> {
 
     release(&sysfs, &planned)?;
 
-    verify_and_publish(roots, mode, &targets, fabric)?;
+    verify_and_publish(roots, mode, &targets, fabric, &p2p)?;
 
     println!("node provisioned: mode={mode}, {} devices", targets.len());
     Ok(())
@@ -292,7 +329,11 @@ fn release(sysfs: &Sysfs, planned: &[Planned]) -> Result<()> {
     Ok(())
 }
 
-fn persist(host_root: &Path, targets: &[Target]) -> Result<()> {
+fn persist<'a>(
+    host_root: &Path,
+    targets: &[Target],
+    ports: impl IntoIterator<Item = &'a SwitchPort>,
+) -> Result<()> {
     let claims: Vec<_> = targets
         .iter()
         .map(|target| modules::Claim {
@@ -311,7 +352,7 @@ fn persist(host_root: &Path, targets: &[Target]) -> Result<()> {
         })
         .collect();
 
-    let overridden = modules::persist(host_root, &claims)?;
+    let overridden = modules::persist(host_root, &claims, ports)?;
     println!("boot config written for {} devices", claims.len());
     if !overridden.is_empty() {
         println!(
@@ -422,14 +463,14 @@ fn target_of(states: &[DeviceState], address: &str, mode: Mode) -> String {
     knobs.join(", ")
 }
 
-fn verify(sysfs: &Sysfs, mode: Mode, targets: &[Target]) -> Result<()> {
+fn verify(sysfs: &Sysfs, mode: Mode, targets: &[Target], p2p: &p2p::Plan) -> Result<()> {
     // A stage reports what it asked for; this reports what is true.
     for target in targets {
         vfio::verify_bound(sysfs, &target.state.address, &target.driver)?;
         nvidia::verify_mode(sysfs, target.state, mode)?;
     }
 
-    Ok(())
+    p2p::verify(sysfs, p2p)
 }
 
 /// One function, so a test holds the order: the fact is published only for a
@@ -441,8 +482,9 @@ fn verify_and_publish(
     mode: Mode,
     targets: &[Target],
     fabric: Destination,
+    p2p: &p2p::Plan,
 ) -> Result<()> {
-    verify(&roots.sysfs(), mode, targets)?;
+    verify(&roots.sysfs(), mode, targets, p2p)?;
     match fabric {
         Destination::ServiceVm => nfd::publish(&roots.host_root),
         Destination::Host | Destination::PpcieVm => nfd::remove(&roots.host_root),
@@ -506,7 +548,7 @@ mod tests {
         fake
     }
 
-    fn hold(proc_root: &TempDir, dev_vfio: &TempDir, pid: u32, comm: &str, group: &str) {
+    pub(crate) fn hold(proc_root: &TempDir, dev_vfio: &TempDir, pid: u32, comm: &str, group: &str) {
         let process = proc_root.path().join(pid.to_string());
         fs::create_dir_all(process.join("fd")).unwrap();
         fs::write(process.join("comm"), format!("{comm}\n")).unwrap();
@@ -516,11 +558,11 @@ mod tests {
         std::os::unix::fs::symlink(&node, process.join("fd").join("3")).unwrap();
     }
 
-    fn roots(sysfs: &Fake, proc_root: &TempDir, dev_vfio: &TempDir, host: &TempDir) -> Roots {
+    pub(crate) fn roots(sysfs: &Fake, proc: &TempDir, vfio: &TempDir, host: &TempDir) -> Roots {
         Roots {
             sysfs: sysfs.root().to_path_buf(),
-            proc: proc_root.path().to_path_buf(),
-            dev_vfio: dev_vfio.path().to_path_buf(),
+            proc: proc.path().to_path_buf(),
+            dev_vfio: vfio.path().to_path_buf(),
             host_root: host.path().to_path_buf(),
         }
     }
@@ -570,6 +612,7 @@ mod tests {
                 module: "vfio_pci".to_string(),
                 driver: "vfio-pci".to_string(),
             }],
+            &[],
         )
         .unwrap();
 
@@ -831,7 +874,7 @@ mod tests {
         assert_eq!(targets.len(), 3);
         assert_eq!(loaded(&on_vfio_pci(states, Destination::Host)).len(), 1);
         let host = tempfile::tempdir().unwrap();
-        persist(host.path(), &targets).unwrap();
+        persist(host.path(), &targets, &[]).unwrap();
         let options = fs::read_to_string(
             host.path()
                 .join("etc/modprobe.d/kata-device-provisioner.conf"),
@@ -875,7 +918,7 @@ mod tests {
     fn failed_preflight_removes_a_previous_positive_fact(empty_roots: (Fake, TempDir, Roots)) {
         let (_sysfs, host, roots) = empty_roots;
         nfd::publish(host.path()).unwrap();
-        assert!(apply(Mode::Off, true, &roots).is_err());
+        assert!(apply(Mode::Off, true, false, &roots).is_err());
         assert!(!nfd::file(host.path()).exists());
     }
 
@@ -908,7 +951,8 @@ mod tests {
                 &roots,
                 Mode::Off,
                 &loaded(&on_vfio_pci(&states, fabric)),
-                fabric
+                fabric,
+                &p2p::Plan::default()
             )
             .is_ok(),
             all_bound

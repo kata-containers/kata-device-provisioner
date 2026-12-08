@@ -19,6 +19,10 @@ profiles:
     bindFabric: true
     ccMode: "off"
 
+    # A ConnectX without ATS fails the run. The error names the mlxconfig
+    # command. The run succeeds after that command and one reboot.
+    p2pRdma: true
+
     nodeFeatureRule:
       enabled: true
 

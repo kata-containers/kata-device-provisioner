@@ -38,8 +38,9 @@ waiting for a reboot:
 ```text
 /etc/modules-load.d/kata-device-provisioner.conf   vfio-pci
 /etc/modprobe.d/kata-device-provisioner.conf       options vfio-pci ids=10de:2330,10de:22a3
-/etc/udev/rules.d/71-kata-device-provisioner.rules for anything needing driver_override
-/etc/kata-device-provisioner/kata-device-provisioner this binary, which those rules run as `probe`
+/etc/udev/rules.d/71-kata-device-provisioner.rules for anything needing driver_override,
+                                                   and the --p2p-rdma port bit
+/etc/kata-device-provisioner/kata-device-provisioner this binary, which those rules run
 ```
 
 That is the whole mechanism. No service runs at boot and nothing is ordered
@@ -63,6 +64,13 @@ would bind part of it is refused before any GPU mode changes, and a fabric
 no run requests stays on the host whole. Stop the host's fabric manager and
 unbind its management PFs first; a target another driver holds is refused. The
 chart passes the flag for a profile that sets `bindFabric: true`.
+
+`apply --mode off --p2p-rdma` also sets up the PCIe path GPUDirect RDMA uses
+between a passthrough GPU and the ConnectX NIC behind the same switch. A run
+that finds a ConnectX without ATS fails and prints the `mlxconfig` command
+that turns it on in the firmware. The run after the reboot passes. The
+mechanism and the reasons are in
+[ARCHITECTURE.md](ARCHITECTURE.md#the-gpudirect-rdma-path).
 
 After `verify`, a run that bound the fabric for a ServiceVM publishes
 `kata.feature.node.kubernetes.io/managed-fabric=true` through NFD's `local`
@@ -117,9 +125,10 @@ cargo build --release
 
 kata-device-provisioner status           # devices this node would provision
 kata-device-provisioner status --all     # every passthrough-capable device
-kata-device-provisioner status --probe   # read live CC mode (root, maps BAR0)
+kata-device-provisioner status --probe   # read live CC mode and the RDMA path (root, maps BAR0)
 
 kata-device-provisioner apply --mode on  # provision this node
+kata-device-provisioner apply --mode off --p2p-rdma  # and the GPUDirect RDMA path
 kata-device-provisioner uninstall        # remove the boot config
 ```
 
@@ -141,6 +150,10 @@ noncoherent, the NVSwitches and the management ConnectX PFs take plain
 catalog does not know, since neither can prove generic `vfio-pci` safe. A
 target another driver holds, a management PF still on `mlx5_core` say, is
 refused before any GPU mode changes, naming the holder.
+
+`--p2p-rdma` refuses a node with a ConnectX on the path that does not expose
+the ATS capability. The error names the `mlxconfig` command. The setting is
+active after a reboot.
 
 Every target must sit in an IOMMU group, and in one VFIO can hand to a VM. A
 group holding devices that go to different VMs, two GPUs or a GPU beside a
