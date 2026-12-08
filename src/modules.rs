@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
+use pcilibs_rs::catalog::PciIdentity;
 use pcilibs_rs::pcie::SwitchPort;
 use pcilibs_rs::DRIVER_VFIO_PCI_TYPE;
 use tempfile::NamedTempFile;
@@ -92,6 +93,8 @@ pub enum Scope {
     /// By vendor and device id, so the binding follows the card if it moves
     /// slot: `modprobe.d` for `vfio-pci`, a udev rule for a variant driver.
     Ids,
+    /// Keep a catalog-based boot claim scoped to the subsystem evaluated at apply time.
+    Subsystem(PciIdentity, u32),
     /// By PCI address as well, for a function whose ids are shared with
     /// devices that must stay on the host: a management ConnectX PF and the
     /// node's data-path NICs.
@@ -173,6 +176,12 @@ pub fn persist<'a>(
             modules.push(&claim.module);
         }
         match claim.scope {
+            Scope::Subsystem(id, class) => {
+                ids.push(format!(
+                    "{:04x}:{:04x}:{:04x}:{:04x}:{class:06x}:ffffff",
+                    id.vendor, id.device, id.subsystem_vendor, id.subsystem_device
+                ));
+            }
             Scope::Ids if !needs_driver_override(&claim.module) => {
                 ids.push(format!("{:04x}:{:04x}", claim.vendor, claim.device));
             }
@@ -427,6 +436,10 @@ pub(crate) mod tests {
             claim("0000:65:00.0", 0x2330, "vfio_pci"),
             claim("0000:ca:00.0", 0x2330, "vfio_pci"),
             claim("0000:06:00.0", 0x22a3, "vfio_pci"),
+            Claim {
+                scope: Scope::Subsystem(PciIdentity::new(0x10de, 0x1eb4, 0x10de, 0x157d), 0x030200),
+                ..claim("0000:c1:00.0", 0x1eb4, "vfio_pci")
+            },
         ];
 
         assert!(persist(host.path(), &devices, &[]).unwrap().is_empty());
@@ -436,7 +449,7 @@ pub(crate) mod tests {
         // Two GPUs of the same model are one id, and the NVSwitch is there too.
         assert_eq!(
             read(&host, MODPROBE),
-            "options vfio-pci ids=10de:22a3,10de:2330\n"
+            "options vfio-pci ids=10de:1eb4:10de:157d:030200:ffffff,10de:22a3,10de:2330\n"
         );
     }
 
